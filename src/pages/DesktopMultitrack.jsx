@@ -220,6 +220,7 @@ import { db, auth, signInWithEmailAndPassword, createUserWithEmailAndPassword, s
 import { collection, addDoc, getDocs, onSnapshot, query, where, orderBy, limit, serverTimestamp, doc, deleteDoc, updateDoc, setDoc, arrayUnion, arrayRemove, or } from 'firebase/firestore'
 import { getSongMusicalKey } from '../utils/transposer.js'
 import { trackUserUsage } from '../utils/usageMetrics'
+import { compactSongForSetlist, fetchGlobalCatalogCached, getCachedGlobalCatalog, sortCatalogNewestFirst } from '../utils/firestoreOptimizations'
 import { DesktopProSubscribeModal } from '../desktop/DesktopProSubscribeModal.jsx'
 import { PAID_PLANS_ENABLED, FREE_LAUNCH_STORAGE_GB } from '../config/features'
 import { LOGO_BLANCO_PNG } from '../utils/publicAssets.js'
@@ -655,11 +656,7 @@ const WEB_GLOBAL_CATALOG_MAX = 600;
 const NATIVE_GLOBAL_CATALOG_MAX = 400;
 
 function sortGlobalCatalogNewestFirst(songs) {
-    return [...songs].sort((a, b) => {
-        const ta = a.createdAt?.toMillis?.() ?? 0;
-        const tb = b.createdAt?.toMillis?.() ?? 0;
-        return tb - ta;
-    });
+    return sortCatalogNewestFirst(songs);
 }
 
 /** Metadato remoto: APK/web (`downloadUrl`) y opcional escritorio (`desktopDownloadUrl` + `versionCode`). */
@@ -1089,7 +1086,7 @@ export default function Multitrack({ session }) {
                             await setDoc(doc(db, 'setlists', sl.id), cleanUndefinedForFirestore({
                                 name: sl.name,
                                 userId: auth.currentUser.uid,
-                                songs: songs,
+                                songs: Array.isArray(songs) ? songs.map(compactSongForSetlist) : [],
                                 mixSettings: mixSettings,
                                 updatedAt: new Date().toISOString()
                             }));
@@ -2262,36 +2259,24 @@ export default function Multitrack({ session }) {
             setGlobalCatalogLoading(false);
             return;
         }
+        const cached = getCachedGlobalCatalog();
+        if (cached?.fresh) {
+            setGlobalSongs(cached.songs);
+            setGlobalCatalogLoading(false);
+            return;
+        }
+        if (cached?.songs?.length) {
+            setGlobalSongs(prev => (prev.length > 0 ? prev : cached.songs));
+        }
         let cancelled = false;
         setGlobalCatalogLoading(true);
         (async () => {
             try {
-                // Query 1: Multitracks — docs with tracks[] array (user-uploaded ZIPs)
-                const qMT = query(
-                    collection(db, 'songs'),
-                    where('tracks', '!=', null),
-                    limit(600)
-                );
-                const qG = query(
-                    collection(db, 'songs'),
-                    or(
-                        where('isGlobal', '==', true),
-                        where('forSale', '==', true)
-                    ),
-                    limit(400)
-                );
-                
-                const [snapMT, snapG] = await Promise.all([getDocs(qMT), getDocs(qG)]);
-                const songs = [];
-                snapMT.forEach(d => songs.push({ id: d.id, ...d.data() }));
-                snapG.forEach(d => {
-                    if (!songs.find(x => x.id === d.id)) songs.push({ id: d.id, ...d.data() });
-                });
-
+                const songs = await fetchGlobalCatalogCached({ db, isNative: true });
                 if (!cancelled) setGlobalSongs(sortGlobalCatalogNewestFirst(songs));
             } catch (e) {
                 console.error('[Global catalog]', e);
-                if (!cancelled) setGlobalSongs([]);
+                if (!cancelled && !cached?.songs?.length) setGlobalSongs([]);
             } finally {
                 if (!cancelled) setGlobalCatalogLoading(false);
             }
@@ -2571,7 +2556,7 @@ export default function Multitrack({ session }) {
                         await setDoc(doc(db, 'setlists', updatedSetlist.id), cleanUndefinedForFirestore({
                             name: updatedSetlist.name,
                             userId: auth.currentUser.uid,
-                            songs: updatedSongs,
+                            songs: updatedSongs.map(compactSongForSetlist),
                             updatedAt: new Date().toISOString()
                         }));
                         updatedSetlist.synced = 1;

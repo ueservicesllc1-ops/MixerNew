@@ -17,6 +17,7 @@ import { getMixerApiBase } from '../mixerApiBase'
 import { collection, addDoc, getDocs, onSnapshot, query, where, orderBy, limit, serverTimestamp, doc, deleteDoc, updateDoc, arrayUnion, arrayRemove, or } from 'firebase/firestore'
 import { getSongMusicalKey } from '../utils/transposer.js'
 import { trackUserUsage } from '../utils/usageMetrics'
+import { compactSongForSetlist, fetchGlobalCatalogCached, getCachedGlobalCatalog, sortCatalogNewestFirst } from '../utils/firestoreOptimizations'
 
 /** updateDoc sin documento → code `not-found` (SDK puede decir que no existe el documento / fila). */
 function isFirestoreDocMissing(err) {
@@ -135,11 +136,7 @@ const WEB_GLOBAL_CATALOG_MAX = 600;
 const NATIVE_GLOBAL_CATALOG_MAX = 400;
 
 function sortGlobalCatalogNewestFirst(songs) {
-    return [...songs].sort((a, b) => {
-        const ta = a.createdAt?.toMillis?.() ?? 0;
-        const tb = b.createdAt?.toMillis?.() ?? 0;
-        return tb - ta;
-    });
+    return sortCatalogNewestFirst(songs);
 }
 
 function parseSemverParts(s) {
@@ -1190,8 +1187,8 @@ export default function Multitrack() {
         };
     }, []);
 
-    // Catálogo Global (VIP): solo se consulta si el usuario tiene plan VIP activo.
-    // En planes Gratis/Estándar se limpia y fuerza la pestaña 'mine' (cero filtración VIP y cero lecturas extra).
+    // Catálogo Global (VIP): solo se consulta bajo demanda al abrir la pestaña Global,
+    // con caché local/en memoria de 30 min para evitar cientos de lecturas repetidas a Firestore.
     useEffect(() => {
         if (!hasVipCatalogAccess) {
             setGlobalSongs([]);
@@ -1199,8 +1196,16 @@ export default function Multitrack() {
             if (libraryTab === 'global') setLibraryTab('mine');
             return;
         }
-        if (isAppNative && libraryTab !== 'global') {
-            setGlobalSongs([]);
+        const cached = getCachedGlobalCatalog();
+        if (cached?.songs?.length) {
+            setGlobalSongs(prev => (prev.length > 0 ? prev : cached.songs));
+        }
+        if (!isLibraryMenuOpen || libraryTab !== 'global') {
+            setGlobalCatalogLoading(false);
+            return;
+        }
+        if (cached?.fresh) {
+            setGlobalSongs(cached.songs);
             setGlobalCatalogLoading(false);
             return;
         }
@@ -1208,35 +1213,17 @@ export default function Multitrack() {
         setGlobalCatalogLoading(true);
         (async () => {
             try {
-                const qMT = query(
-                    collection(db, 'songs'),
-                    where('tracks', '!=', null),
-                    limit(isAppNative ? 600 : 800)
-                );
-                const qG = query(
-                    collection(db, 'songs'),
-                    or(
-                        where('isGlobal', '==', true),
-                        where('forSale', '==', true)
-                    ),
-                    limit(400)
-                );
-                const [snapMT, snapG] = await Promise.all([getDocs(qMT), getDocs(qG)]);
-                const songs = [];
-                snapMT.forEach(d => songs.push({ id: d.id, ...d.data() }));
-                snapG.forEach(d => {
-                    if (!songs.find(x => x.id === d.id)) songs.push({ id: d.id, ...d.data() });
-                });
+                const songs = await fetchGlobalCatalogCached({ db, isNative: isAppNative });
                 if (!cancelled) setGlobalSongs(sortGlobalCatalogNewestFirst(songs));
             } catch (e) {
                 console.error('[Global catalog]', e);
-                if (!cancelled) setGlobalSongs([]);
+                if (!cancelled && !cached?.songs?.length) setGlobalSongs([]);
             } finally {
                 if (!cancelled) setGlobalCatalogLoading(false);
             }
         })();
         return () => { cancelled = true; };
-    }, [libraryTab, isAppNative, hasVipCatalogAccess]);
+    }, [libraryTab, isLibraryMenuOpen, isAppNative, hasVipCatalogAccess]);
 
     const handleCreateSetlist = async () => {
         if (!newSetlistName.trim()) return;
@@ -1343,16 +1330,32 @@ export default function Multitrack() {
                 }));
             }
 
-            // Guardar letras y acordes offline silenciosamente en paralelo
+            // Guardar letras y acordes offline silenciosamente (evitando lecturas a Firestore si ya están en caché local)
             try {
-                const [lyricsSnap, chordsSnap] = await Promise.all([
-                    getDocs(query(collection(db, 'lyrics'), where('songId', '==', song.id))),
-                    getDocs(query(collection(db, 'chords'), where('songId', '==', song.id))),
+                const [cachedLyrics, cachedChords] = await Promise.all([
+                    LocalFileManager.getTextLocal(song.id, 'lyrics'),
+                    LocalFileManager.getTextLocal(song.id, 'chords'),
                 ]);
-                const lyricsText = !lyricsSnap.empty ? (lyricsSnap.docs[0].data().text || '') : (song.lyrics || '');
-                const chordsText = !chordsSnap.empty ? (chordsSnap.docs[0].data().text || '') : (song.chords || '');
-                if (lyricsText) await LocalFileManager.saveTextLocal(song.id, 'lyrics', lyricsText);
-                if (chordsText) await LocalFileManager.saveTextLocal(song.id, 'chords', chordsText);
+                const tasks = [];
+                if (!cachedLyrics) {
+                    tasks.push(
+                        getDocs(query(collection(db, 'lyrics'), where('songId', '==', song.id)))
+                            .then((snap) => {
+                                const text = !snap.empty ? (snap.docs[0].data().text || '') : (song.lyrics || '');
+                                if (text) return LocalFileManager.saveTextLocal(song.id, 'lyrics', text);
+                            })
+                    );
+                }
+                if (!cachedChords) {
+                    tasks.push(
+                        getDocs(query(collection(db, 'chords'), where('songId', '==', song.id)))
+                            .then((snap) => {
+                                const text = !snap.empty ? (snap.docs[0].data().text || '') : (song.chords || '');
+                                if (text) return LocalFileManager.saveTextLocal(song.id, 'chords', text);
+                            })
+                    );
+                }
+                if (tasks.length > 0) await Promise.all(tasks);
             } catch { /* non-blocking offline text cache */ }
 
             preloadCache.current.set(song.id, trackBuffers);
@@ -1441,13 +1444,18 @@ export default function Multitrack() {
             return alert("Por favor, selecciona un setlist primero antes de añadir canciones.");
         }
 
+        const alreadyInSetlist = (activeSetlist.songs || []).some((s) => s.id === song.id);
+        const compactSong = compactSongForSetlist(song);
+
         // En Web: añadir al setlist de inmediato (sin bloquear la UI ni cerrar el modal)
         // y descargar + decodificar silenciosamente en segundo plano (simultáneo) hasta quedar READY.
         if (!isAppNative) {
             try {
-                await updateDoc(doc(db, 'setlists', activeSetlist.id), {
-                    songs: arrayUnion(song)
-                });
+                if (!alreadyInSetlist) {
+                    await updateDoc(doc(db, 'setlists', activeSetlist.id), {
+                        songs: arrayUnion(compactSong)
+                    });
+                }
                 // Descarga silenciosa en segundo plano sin await bloqueante
                 preloadSingleSongWeb(song);
             } catch (error) {
@@ -1559,9 +1567,11 @@ export default function Multitrack() {
 
             setDownloadProgress({ songId: song.id, text: 'Guardando en Setlist...' });
 
-            await updateDoc(doc(db, 'setlists', activeSetlist.id), {
-                songs: arrayUnion(song)
-            });
+            if (!alreadyInSetlist) {
+                await updateDoc(doc(db, 'setlists', activeSetlist.id), {
+                    songs: arrayUnion(compactSong)
+                });
+            }
 
             setIsLibraryMenuOpen(false);
         } catch (error) {
