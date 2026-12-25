@@ -185,15 +185,23 @@ struct LibraryDrawerSheet: View {
                                 Spacer()
                                 
                                 Button(action: {
-                                    if let tracks = song.tracks, !tracks.isEmpty {
-                                        AudioEngineViewModel.shared.loadSong(song)
-                                    }
                                     addedSongIds.insert(song.id)
-                                    onAddSongToSetlist?(song)
+                                    if let onAdd = onAddSongToSetlist {
+                                        onAdd(song)
+                                    } else {
+                                        DownloadManager.shared.downloadSongStems(song: song)
+                                    }
+                                    // Solo cargar en la consola automáticamente si no hay ninguna canción cargada ni sonando.
+                                    // Si ya hay una canción sonando (o cargada), descargar silenciosamente en segundo plano sin interrumpirla.
+                                    let engine = AudioEngineViewModel.shared
+                                    if !engine.isPlaying && engine.currentSong == nil,
+                                       let tracks = song.tracks, !tracks.isEmpty {
+                                        engine.loadSong(song)
+                                    }
                                 }) {
                                     HStack(spacing: 4) {
                                         Image(systemName: addedSongIds.contains(song.id) ? "checkmark" : "plus")
-                                        Text(addedSongIds.contains(song.id) ? "Añadido" : "Añadir / Cargar")
+                                        Text(addedSongIds.contains(song.id) ? "Añadido" : "Añadir")
                                     }
                                     .font(.system(size: 11, weight: .bold))
                                     .padding(.horizontal, 10)
