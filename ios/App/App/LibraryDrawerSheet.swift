@@ -314,18 +314,32 @@ struct LibraryDrawerSheet: View {
             }
     }
     
+    private func parseBpm(_ data: [String: Any]) -> Double? {
+        for key in ["bpm", "tempo"] {
+            if let v = data[key] as? Double { return v }
+            if let v = data[key] as? Int { return Double(v) }
+            if let v = data[key] as? String, let d = Double(v) { return d }
+        }
+        return nil
+    }
+    
+    private func parseTrackPath(_ dict: [String: Any]) -> String {
+        for key in ["path", "url", "normalizedUrl", "fileUrl", "downloadUrl"] {
+            if let s = dict[key] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return ""
+    }
+    
     private func parseSong(doc: QueryDocumentSnapshot) -> Song? {
         let data = doc.data()
         let sId = doc.documentID
         let sName = data["name"] as? String ?? (data["title"] as? String ?? "Canción")
         let sArtist = data["artist"] as? String
         let sKey = data["key"] as? String
-        let sBpm: Double? = (data["bpm"] as? Double)
-            ?? (data["tempo"] as? Double)
-            ?? (data["bpm"] as? Int).map { Double($0) }
-            ?? (data["tempo"] as? Int).map { Double($0) }
-            ?? (data["bpm"] as? String).flatMap { Double($0) }
-            ?? (data["tempo"] as? String).flatMap { Double($0) }
+        let sBpm = parseBpm(data)
         
         var parsedTracks: [SongTrack] = []
         var seenTrackIds = Set<String>()
@@ -343,13 +357,7 @@ struct LibraryDrawerSheet: View {
             if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) {
                 continue
             }
-            let tPath = (tData["path"] as? String)
-                        ?? (tData["url"] as? String)
-                        ?? (tData["normalizedUrl"] as? String)
-                        ?? (tData["fileUrl"] as? String)
-                        ?? (tData["downloadUrl"] as? String)
-                        ?? ""
-            let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPath = parseTrackPath(tData)
             guard !trimmedPath.isEmpty else { continue }
             
             let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -371,13 +379,7 @@ struct LibraryDrawerSheet: View {
                     let tName = (tData["name"] as? String ?? (tData["title"] as? String ?? key))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) { continue }
-                    let tPath = (tData["path"] as? String)
-                                ?? (tData["url"] as? String)
-                                ?? (tData["normalizedUrl"] as? String)
-                                ?? (tData["fileUrl"] as? String)
-                                ?? (tData["downloadUrl"] as? String)
-                                ?? ""
-                    let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedPath = parseTrackPath(tData)
                     guard !trimmedPath.isEmpty else { continue }
                     let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     var uniqueId = rawId.isEmpty ? "\(sId)_\(key)_\(idx)" : rawId

@@ -3,6 +3,25 @@ import FirebaseFirestore
 import Combine
 import FirebaseAuth
 
+private func parseBpmFromDict(_ dict: [String: Any]) -> Double? {
+    for key in ["bpm", "tempo"] {
+        if let v = dict[key] as? Double { return v }
+        if let v = dict[key] as? Int { return Double(v) }
+        if let v = dict[key] as? String, let d = Double(v) { return d }
+    }
+    return nil
+}
+
+private func parseTrackPathFromDict(_ dict: [String: Any]) -> String {
+    for key in ["path", "url", "normalizedUrl", "fileUrl", "downloadUrl"] {
+        if let s = dict[key] as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+    }
+    return ""
+}
+
 struct SongTrack: Identifiable, Codable {
     var id: String
     var path: String
@@ -131,12 +150,7 @@ class DataStore: ObservableObject {
                         let sName = sData["name"] as? String ?? (sData["title"] as? String ?? "Canción")
                         let sArtist = sData["artist"] as? String
                         let sKey = sData["key"] as? String
-                        let sBpm: Double? = (sData["bpm"] as? Double)
-                            ?? (sData["tempo"] as? Double)
-                            ?? (sData["bpm"] as? Int).map { Double($0) }
-                            ?? (sData["tempo"] as? Int).map { Double($0) }
-                            ?? (sData["bpm"] as? String).flatMap { Double($0) }
-                            ?? (sData["tempo"] as? String).flatMap { Double($0) }
+                        let sBpm = parseBpmFromDict(sData)
                         
                         var parsedTracks: [SongTrack] = []
                         var seenTrackIds = Set<String>()
@@ -147,13 +161,7 @@ class DataStore: ObservableObject {
                                 if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) {
                                     continue
                                 }
-                                let tPath = (tData["path"] as? String)
-                                    ?? (tData["url"] as? String)
-                                    ?? (tData["normalizedUrl"] as? String)
-                                    ?? (tData["fileUrl"] as? String)
-                                    ?? (tData["downloadUrl"] as? String)
-                                    ?? ""
-                                let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let trimmedPath = parseTrackPathFromDict(tData)
                                 guard !trimmedPath.isEmpty else { continue }
                                 
                                 let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -244,10 +252,7 @@ class DataStore: ObservableObject {
         let sName = data["name"] as? String ?? (data["title"] as? String ?? "Canción")
         let sArtist = data["artist"] as? String
         let sKey = data["key"] as? String
-        let sBpm: Double? = (data["bpm"] as? Double)
-            ?? (data["tempo"] as? Double)
-            ?? (data["bpm"] as? Int).map { Double($0) }
-            ?? (data["bpm"] as? String).flatMap { Double($0) }
+        let sBpm = parseBpmFromDict(data)
         
         var parsedTracks: [SongTrack] = []
         var seenTrackIds = Set<String>()
@@ -266,13 +271,7 @@ class DataStore: ObservableObject {
             if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) {
                 continue
             }
-            let tPath = (tData["path"] as? String)
-                        ?? (tData["url"] as? String)
-                        ?? (tData["normalizedUrl"] as? String)
-                        ?? (tData["fileUrl"] as? String)
-                        ?? (tData["downloadUrl"] as? String)
-                        ?? ""
-            let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPath = parseTrackPathFromDict(tData)
             guard !trimmedPath.isEmpty else { continue }
             
             let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,13 +294,7 @@ class DataStore: ObservableObject {
                     let tName = (tData["name"] as? String ?? (tData["title"] as? String ?? key))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) { continue }
-                    let tPath = (tData["path"] as? String)
-                                ?? (tData["url"] as? String)
-                                ?? (tData["normalizedUrl"] as? String)
-                                ?? (tData["fileUrl"] as? String)
-                                ?? (tData["downloadUrl"] as? String)
-                                ?? ""
-                    let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedPath = parseTrackPathFromDict(tData)
                     guard !trimmedPath.isEmpty else { continue }
                     let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     var uniqueId = rawId.isEmpty ? "\(id)_\(key)_\(idx)" : rawId
