@@ -350,32 +350,56 @@ class DataStore: ObservableObject {
         }
     }
     
-    func removeSongFromSetlist(songId: String, setlistId: String? = nil) {
+    func removeSongFromSetlist(songId: String, atIndex: Int? = nil, setlistId: String? = nil) {
         let targetId = setlistId ?? activeSetlistId ?? setlists.first?.id
         guard let targetId = targetId else { return }
         
-        if let idx = setlists.firstIndex(where: { $0.id == targetId }),
-           var songs = setlists[idx].songs {
+        DispatchQueue.main.async {
+            guard let idx = self.setlists.firstIndex(where: { $0.id == targetId }),
+                  var songs = self.setlists[idx].songs else { return }
             
+            var removed = false
             if let songIdx = songs.firstIndex(where: { $0.id == songId }) {
                 songs.remove(at: songIdx)
-                setlists[idx].songs = songs
-                saveSetlistsCache(setlists)
-                
-                let updatedSongsDict = songs.map { song -> [String: Any] in
+                removed = true
+            } else if let atIndex = atIndex, atIndex >= 0 && atIndex < songs.count {
+                songs.remove(at: atIndex)
+                removed = true
+            }
+            
+            guard removed else { return }
+            
+            self.setlists[idx].songs = songs
+            self.saveSetlistsCache(self.setlists)
+            
+            let updatedSongsDict: [[String: Any]] = songs.map { song in
+                let trackDicts: [[String: Any]] = (song.tracks ?? []).map { tr in
                     [
-                        "id": song.id,
-                        "name": song.name,
-                        "artist": song.artist ?? "",
-                        "key": song.key ?? "C",
-                        "bpm": song.bpm ?? 120.0,
-                        "tracks": song.tracks?.map { ["id": $0.id, "path": $0.path, "url": $0.path, "name": $0.name ?? ""] } ?? []
+                        "id": tr.id,
+                        "path": tr.path,
+                        "url": tr.path,
+                        "name": tr.name ?? ""
                     ]
                 }
-                
-                db.collection("setlists").document(targetId).updateData([
-                    "songs": updatedSongsDict
-                ])
+                return [
+                    "id": song.id,
+                    "name": song.name,
+                    "artist": song.artist ?? "",
+                    "key": song.key ?? "C",
+                    "bpm": song.bpm ?? 120.0,
+                    "tracks": trackDicts
+                ]
+            }
+            
+            self.db.collection("setlists").document(targetId).updateData([
+                "songs": updatedSongsDict
+            ]) { [weak self] error in
+                if let error = error {
+                    print("[DataStore] updateData removeSong error: \(error.localizedDescription), trying setData merge")
+                    self?.db.collection("setlists").document(targetId).setData([
+                        "songs": updatedSongsDict
+                    ], merge: true)
+                }
             }
         }
     }

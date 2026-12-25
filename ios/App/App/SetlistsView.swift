@@ -190,23 +190,20 @@ struct SetlistsView: View {
                                     }
                                     .buttonStyle(PlainButtonStyle())
                                     
-                                    Menu {
-                                        Button(action: {
-                                            downloader.downloadSongStems(song: song)
-                                        }) {
-                                            Label("Descargar / Precargar ahora", systemImage: "arrow.down.circle")
-                                        }
-                                        Button(role: .destructive, action: {
-                                            dataStore.removeSongFromSetlist(songId: song.id)
-                                        }) {
-                                            Label("Eliminar de este setlist", systemImage: "trash")
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis")
-                                            .font(.system(size: 12, weight: .bold))
-                                            .foregroundColor(Color.zionTextSecondary)
-                                            .padding(4)
+                                    Button(action: {
+                                        dataStore.removeSongFromSetlist(
+                                            songId: song.id,
+                                            atIndex: index,
+                                            setlistId: activeSetlist.id
+                                        )
+                                    }) {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                                            .foregroundColor(Color.zionRed.opacity(0.85))
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(BorderlessButtonStyle())
                                 }
                                 .padding(.vertical, compact ? 6 : 8)
                                 .padding(.horizontal, compact ? 8 : 10)
