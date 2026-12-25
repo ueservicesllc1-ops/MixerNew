@@ -119,7 +119,7 @@ class AudioEngineViewModel: ObservableObject {
         loadTracks(tracks, songId: currentSong?.id, songForWaveform: currentSong, activeSetlist: nil)
     }
 
-    private func loadTracks(_ tracks: [SongTrack], songId: String?, songForWaveform: Song?, activeSetlist: Setlist?) {
+    private func loadTracks(_ tracks: [SongTrack], songId: String?, songForWaveform: Song?, activeSetlist: Setlist?, allowCorruptRetry: Bool = true) {
         loadGeneration += 1
         let myGen = loadGeneration
 
@@ -133,7 +133,23 @@ class AudioEngineViewModel: ObservableObject {
             self.waveformPeaks = cachedPeaks ?? []
         }
 
-        guard !tracks.isEmpty else {
+        // Filter out non-playable preview mix & guarantee every track has a unique non-empty ID
+        // (duplicate/empty IDs cause SwiftUI ForEach and audioFiles[track.id] to collapse into 1 track!)
+        var seenIds = Set<String>()
+        let sanitizedTracks: [SongTrack] = tracks.enumerated().compactMap { idx, tr in
+            let nameTrimmed = (tr.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if nameTrimmed == "__PreviewMix" { return nil }
+            let pathTrimmed = tr.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pathTrimmed.isEmpty else { return nil }
+            var uid = tr.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if uid.isEmpty || seenIds.contains(uid) {
+                uid = "\(songId ?? "song")_\(nameTrimmed.isEmpty ? "track" : nameTrimmed)_\(idx)"
+            }
+            seenIds.insert(uid)
+            return SongTrack(id: uid, path: pathTrimmed, name: nameTrimmed.isEmpty ? "Track \(idx + 1)" : nameTrimmed)
+        }
+
+        guard !sanitizedTracks.isEmpty else {
             DispatchQueue.main.async {
                 self.loadedTracks.removeAll()
                 self.isLoading = false
@@ -143,7 +159,7 @@ class AudioEngineViewModel: ObservableObject {
         }
 
         // Sort tracks so Click / Guia / Guide / Cue are ALWAYS FIRST
-        let sortedTracks = tracks.sorted { a, b in
+        let sortedTracks = sanitizedTracks.sorted { a, b in
             let isClickA = Self.isClickOrGuideTrack(a.name)
             let isClickB = Self.isClickOrGuideTrack(b.name)
             if isClickA && !isClickB { return true }
@@ -161,12 +177,12 @@ class AudioEngineViewModel: ObservableObject {
             DownloadManager.shared.downloadAllTracks(for: sortedTracks, maxConcurrent: 3) { [weak self] success in
                 guard let self = self, self.loadGeneration == myGen else { return }
                 if success {
-                    self.loadTracks(sortedTracks, songId: songId, songForWaveform: songForWaveform, activeSetlist: activeSetlist)
+                    self.loadTracks(sortedTracks, songId: songId, songForWaveform: songForWaveform, activeSetlist: activeSetlist, allowCorruptRetry: allowCorruptRetry)
                 } else {
                     // Even if 1 track failed, try loading whatever tracks succeeded
                     let available = sortedTracks.filter { DownloadManager.shared.isTrackDownloaded($0) }
                     if !available.isEmpty {
-                        self.loadTracks(available, songId: songId, songForWaveform: songForWaveform, activeSetlist: activeSetlist)
+                        self.loadTracks(available, songId: songId, songForWaveform: songForWaveform, activeSetlist: activeSetlist, allowCorruptRetry: false)
                     } else {
                         DispatchQueue.main.async {
                             self.isLoading = false
@@ -190,6 +206,7 @@ class AudioEngineViewModel: ObservableObject {
             guard let self = self, self.loadGeneration == myGen else { return }
 
             var openedFiles: [(SongTrack, AVAudioFile)] = []
+            var failedTracks: [SongTrack] = []
             var maxDuration: Double = 0
 
             let usePrewarmed = (songId != nil && self.prewarmedSongId == songId)
@@ -214,7 +231,18 @@ class AudioEngineViewModel: ObservableObject {
                     print("[AudioEngine] Error opening \(track.name ?? track.id): \(error.localizedDescription)")
                     // Mark corrupt file so next load re-downloads it
                     DownloadManager.shared.removeCorruptTrack(track)
+                    failedTracks.append(track)
                 }
+            }
+
+            // If some cached tracks were corrupt (e.g. saved with wrong extension before fix),
+            // automatically re-download them once before giving up so all stems load.
+            if !failedTracks.isEmpty && allowCorruptRetry {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.loadGeneration == myGen else { return }
+                    self.loadTracks(sortedTracks, songId: songId, songForWaveform: songForWaveform, activeSetlist: activeSetlist, allowCorruptRetry: false)
+                }
+                return
             }
 
             if usePrewarmed {

@@ -136,6 +136,34 @@ class DownloadManager: ObservableObject {
         return nil
     }
     
+    // Helper to safely build proxy/signed-url requests with proper query parameter encoding
+    // (encodes &, +, =, #, spaces, accents, etc. which .urlQueryAllowed misses!)
+    private func buildProxyURL(base: String, endpoint: String, paramName: String, value: String) -> URL? {
+        guard var components = URLComponents(string: "\(base)\(endpoint)") else { return nil }
+        components.queryItems = [URLQueryItem(name: paramName, value: value)]
+        // URLComponents does not percent-encode '+' in query values; encode it explicitly for Express servers
+        if let rawQuery = components.percentEncodedQuery {
+            components.percentEncodedQuery = rawQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+
+    // Extract the real audio file extension even when the path is wrapped in /api/download?url=...
+    private func extractAudioExtension(from path: String) -> String {
+        let validURL = getValidURL(from: path)
+        if let url = validURL,
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let innerUrlStr = comps.queryItems?.first(where: { $0.name == "url" || $0.name == "fileUrl" })?.value,
+           let innerURL = getValidURL(from: innerUrlStr) {
+            let innerExt = innerURL.pathExtension.lowercased()
+            if !innerExt.isEmpty && innerExt.count <= 5 {
+                return innerExt
+            }
+        }
+        let ext = (validURL?.pathExtension ?? "").lowercased()
+        return (ext.isEmpty || ext.count > 5) ? "mp3" : ext
+    }
+
     // Stable filename based on SHA256 hash of URL path (preserved identically across app updates!)
     func getLocalFilename(for track: SongTrack) -> String {
         guard let data = track.path.data(using: .utf8) else {
@@ -143,10 +171,7 @@ class DownloadManager: ObservableObject {
         }
         let hash = SHA256.hash(data: data)
         let hashString = hash.compactMap { String(format: "%02x", $0) }.joined()
-        
-        let validURL = getValidURL(from: track.path)
-        let ext = validURL?.pathExtension ?? "mp3"
-        let fileExt = (ext.isEmpty || ext.count > 5) ? "mp3" : ext
+        let fileExt = extractAudioExtension(from: track.path)
         return "\(hashString).\(fileExt)"
     }
     
@@ -224,19 +249,20 @@ class DownloadManager: ObservableObject {
     }
     
     private func perform3TierDownload(track: SongTrack, filename: String) -> Bool {
-        let rawPath = track.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawPath = track.path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawPath.isEmpty else { return false }
         
         let proxyBase = "https://mixernew-production.up.railway.app"
+        if rawPath.hasPrefix("/") {
+            rawPath = "\(proxyBase)\(rawPath)"
+        }
         let isB2Url = rawPath.contains("backblazeb2.com") ||
                       rawPath.contains("bcg.cloud") ||
                       rawPath.contains("b-cdn.net")
         
         // TIER 1: Try B2 Pre-Signed URL Fast Path (for B2 URLs)
         if isB2Url && !rawPath.contains("/api/download?") {
-            if let encodedPath = rawPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-               let signedApiURL = URL(string: "\(proxyBase)/api/b2-signed-url?fileUrl=\(encodedPath)") {
-                
+            if let signedApiURL = buildProxyURL(base: proxyBase, endpoint: "/api/b2-signed-url", paramName: "fileUrl", value: rawPath) {
                 var signedReq = URLRequest(url: signedApiURL)
                 signedReq.timeoutInterval = 8
                 
@@ -264,11 +290,11 @@ class DownloadManager: ObservableObject {
         }
         
         // TIER 2: Railway Proxy Download Endpoint (Handles B2 auth & CORS/ISP relay)
-        let proxiedPath = rawPath.contains("/api/download?url=")
-            ? rawPath
-            : "\(proxyBase)/api/download?url=\(rawPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? rawPath)"
+        let proxyURL: URL? = rawPath.contains("/api/download?url=")
+            ? getValidURL(from: rawPath)
+            : buildProxyURL(base: proxyBase, endpoint: "/api/download", paramName: "url", value: rawPath)
         
-        if let proxyURL = getValidURL(from: proxiedPath) {
+        if let proxyURL = proxyURL {
             if downloadFileToDisk(from: proxyURL, filename: filename) {
                 return true
             }
@@ -305,6 +331,13 @@ class DownloadManager: ObservableObject {
             guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                 print("[DownloadManager] HTTP status \(code) from \(url.host ?? "")")
+                return
+            }
+            
+            // Reject HTML / JSON error responses returned with HTTP 200
+            if let mime = httpResponse.mimeType?.lowercased(),
+               (mime.contains("text/html") || mime.contains("application/json") || mime.contains("text/plain")) {
+                print("[DownloadManager] Rejecting non-audio MIME (\(mime)) for \(filename)")
                 return
             }
             

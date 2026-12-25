@@ -2,6 +2,28 @@ import SwiftUI
 import FirebaseFirestore
 import FirebaseAuth
 
+private final class GlobalCatalogCache {
+    static let shared = GlobalCatalogCache()
+    private let ttl: TimeInterval = 30 * 60 // 30 minutos
+    private var cachedAt: Date?
+    private var songs: [Song] = []
+    
+    func getIfFresh() -> [Song]? {
+        guard let cachedAt = cachedAt,
+              !songs.isEmpty,
+              Date().timeIntervalSince(cachedAt) < ttl else {
+            return nil
+        }
+        return songs
+    }
+    
+    func save(_ list: [Song]) {
+        guard !list.isEmpty else { return }
+        self.songs = list
+        self.cachedAt = Date()
+    }
+}
+
 struct LibraryDrawerSheet: View {
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject var downloader = DownloadManager.shared
@@ -14,13 +36,17 @@ struct LibraryDrawerSheet: View {
     @State private var addedSongIds: Set<String> = []
     
     var isEmbedded: Bool = false
-    var canAccessGlobal: Bool = false
+    var canAccessGlobal: Bool = !ZionFeatureFlags.paidPlansEnabled
     var onAddSongToSetlist: ((Song) -> Void)? = nil
+    
+    private var effectiveGlobalAccess: Bool {
+        !ZionFeatureFlags.paidPlansEnabled || canAccessGlobal
+    }
     
     private let db = Firestore.firestore()
     
     var filteredSongs: [Song] {
-        let base = (libraryTab == "global" && canAccessGlobal) ? globalSongs : mySongs
+        let base = (libraryTab == "global" && effectiveGlobalAccess) ? globalSongs : mySongs
         guard !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return base }
         let q = searchQuery.lowercased()
         return base.filter {
@@ -64,7 +90,7 @@ struct LibraryDrawerSheet: View {
                     .cornerRadius(6)
                 }
                 
-                if canAccessGlobal {
+                if effectiveGlobalAccess {
                     Button(action: { libraryTab = "global" }) {
                         HStack(spacing: 4) {
                             Image(systemName: "globe")
@@ -192,40 +218,99 @@ struct LibraryDrawerSheet: View {
         .background(Color.zionBackground.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear {
-            if !canAccessGlobal {
+            if !effectiveGlobalAccess {
                 libraryTab = "mine"
             }
             fetchSongs()
         }
     }
     
-    private func fetchSongs() {
+    private func fetchSongs(forceRefreshGlobal: Bool = false) {
         guard let uid = Auth.auth().currentUser?.uid else { return }
         isLoading = true
         
+        // 1. Mis canciones (propias del usuario)
         db.collection("songs")
             .whereField("userId", isEqualTo: uid)
             .getDocuments { snapshot, _ in
                 if let docs = snapshot?.documents {
-                    self.mySongs = docs.compactMap { self.parseSong(doc: $0) }
+                    self.mySongs = docs
+                        .compactMap { self.parseSong(doc: $0) }
+                        .filter { ($0.tracks?.count ?? 0) > 0 }
                 }
                 
-                guard self.canAccessGlobal else {
+                guard self.effectiveGlobalAccess else {
                     self.globalSongs = []
                     self.isLoading = false
                     return
                 }
                 
+                // Usar caché en memoria (30 min) para ahorrar lecturas de Firestore
+                if !forceRefreshGlobal, let cached = GlobalCatalogCache.shared.getIfFresh() {
+                    self.globalSongs = cached
+                    self.isLoading = false
+                    return
+                }
+                
+                // 2. Catálogo Global VIP completo (paridad exacta con Android 2.0 y Web):
+                //    tracks != null  +  isGlobal == true  +  forSale == true
+                let group = DispatchGroup()
+                let lock = NSLock()
+                var mergedById: [String: Song] = [:]
+                
+                let mergeDocs: ([QueryDocumentSnapshot]?) -> Void = { docs in
+                    guard let docs = docs else { return }
+                    let parsed = docs
+                        .compactMap { self.parseSong(doc: $0) }
+                        .filter { ($0.tracks?.count ?? 0) > 0 }
+                    lock.lock()
+                    for s in parsed {
+                        if let existing = mergedById[s.id] {
+                            if (s.tracks?.count ?? 0) > (existing.tracks?.count ?? 0) {
+                                mergedById[s.id] = s
+                            }
+                        } else {
+                            mergedById[s.id] = s
+                        }
+                    }
+                    lock.unlock()
+                }
+                
+                group.enter()
+                self.db.collection("songs")
+                    .whereField("tracks", isNotEqualTo: NSNull())
+                    .limit(to: 600)
+                    .getDocuments { snap, _ in
+                        mergeDocs(snap?.documents)
+                        group.leave()
+                    }
+                
+                group.enter()
                 self.db.collection("songs")
                     .whereField("isGlobal", isEqualTo: true)
                     .limit(to: 400)
-                    .getDocuments { globalSnap, _ in
-                        self.isLoading = false
-                        let allDocs = globalSnap?.documents ?? []
-                        self.globalSongs = allDocs
-                            .compactMap { self.parseSong(doc: $0) }
-                            .filter { ($0.tracks?.count ?? 0) > 0 }
+                    .getDocuments { snap, _ in
+                        mergeDocs(snap?.documents)
+                        group.leave()
                     }
+                
+                group.enter()
+                self.db.collection("songs")
+                    .whereField("forSale", isEqualTo: true)
+                    .limit(to: 400)
+                    .getDocuments { snap, _ in
+                        mergeDocs(snap?.documents)
+                        group.leave()
+                    }
+                
+                group.notify(queue: .main) {
+                    let sorted = mergedById.values.sorted {
+                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                    }
+                    self.globalSongs = sorted
+                    GlobalCatalogCache.shared.save(sorted)
+                    self.isLoading = false
+                }
             }
     }
     
@@ -238,48 +323,73 @@ struct LibraryDrawerSheet: View {
         let sBpm: Double? = (data["bpm"] as? Double)
             ?? (data["tempo"] as? Double)
             ?? (data["bpm"] as? Int).map { Double($0) }
+            ?? (data["tempo"] as? Int).map { Double($0) }
             ?? (data["bpm"] as? String).flatMap { Double($0) }
+            ?? (data["tempo"] as? String).flatMap { Double($0) }
         
         var parsedTracks: [SongTrack] = []
+        var seenTrackIds = Set<String>()
         
         let rawArray = (data["tracks"] as? [[String: Any]]) ??
                        (data["stems"] as? [[String: Any]]) ??
                        (data["audioFiles"] as? [[String: Any]]) ??
                        (data["files"] as? [[String: Any]]) ?? []
         
-        for tData in rawArray {
-            let tId = tData["id"] as? String ?? UUID().uuidString
-            let tPath = tData["path"] as? String ??
-                        (tData["url"] as? String ??
-                        (tData["fileUrl"] as? String ??
-                        (tData["downloadUrl"] as? String ?? "")))
-            let tName = tData["name"] as? String ??
+        for (tIdx, tData) in rawArray.enumerated() {
+            let tName = (tData["name"] as? String ??
                         (tData["title"] as? String ??
-                        (tData["type"] as? String ?? "Track"))
-            let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedPath.isEmpty {
-                parsedTracks.append(SongTrack(id: tId, path: trimmedPath, name: tName))
+                        (tData["type"] as? String ?? "Track \(tIdx + 1)")))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+            if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) {
+                continue
             }
+            let tPath = (tData["path"] as? String)
+                        ?? (tData["url"] as? String)
+                        ?? (tData["normalizedUrl"] as? String)
+                        ?? (tData["fileUrl"] as? String)
+                        ?? (tData["downloadUrl"] as? String)
+                        ?? ""
+            let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty else { continue }
+            
+            let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var uniqueId = rawId.isEmpty ? "\(sId)_\(tName)_\(tIdx)" : rawId
+            if seenTrackIds.contains(uniqueId) {
+                uniqueId = "\(sId)_\(tName)_\(tIdx)"
+            }
+            seenTrackIds.insert(uniqueId)
+            parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: tName))
         }
         
         if parsedTracks.isEmpty {
             let rawDict = (data["tracks"] as? [String: Any]) ?? (data["stems"] as? [String: Any]) ?? [:]
-            for (key, val) in rawDict {
+            for (idx, entry) in rawDict.enumerated() {
+                let key = entry.key
+                let val = entry.value
+                if key == "__PreviewMix" { continue }
                 if let tData = val as? [String: Any] {
-                    let tId = tData["id"] as? String ?? key
-                    let tPath = tData["path"] as? String ??
-                                (tData["url"] as? String ??
-                                (tData["fileUrl"] as? String ??
-                                (tData["downloadUrl"] as? String ?? "")))
-                    let tName = tData["name"] as? String ?? (tData["title"] as? String ?? key)
+                    let tName = (tData["name"] as? String ?? (tData["title"] as? String ?? key))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) { continue }
+                    let tPath = (tData["path"] as? String)
+                                ?? (tData["url"] as? String)
+                                ?? (tData["normalizedUrl"] as? String)
+                                ?? (tData["fileUrl"] as? String)
+                                ?? (tData["downloadUrl"] as? String)
+                                ?? ""
                     let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmedPath.isEmpty {
-                        parsedTracks.append(SongTrack(id: tId, path: trimmedPath, name: tName))
-                    }
+                    guard !trimmedPath.isEmpty else { continue }
+                    let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var uniqueId = rawId.isEmpty ? "\(sId)_\(key)_\(idx)" : rawId
+                    if seenTrackIds.contains(uniqueId) { uniqueId = "\(sId)_\(key)_\(idx)" }
+                    seenTrackIds.insert(uniqueId)
+                    parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: tName))
                 } else if let tPath = val as? String {
                     let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmedPath.isEmpty {
-                        parsedTracks.append(SongTrack(id: key, path: trimmedPath, name: key))
+                        let uniqueId = seenTrackIds.contains(key) ? "\(sId)_\(key)_\(idx)" : key
+                        seenTrackIds.insert(uniqueId)
+                        parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: key))
                     }
                 }
             }

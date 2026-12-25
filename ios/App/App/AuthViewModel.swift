@@ -50,7 +50,8 @@ class AuthViewModel: ObservableObject {
     @Published var isResendingVerification: Bool = false
     
     var hasVipAccess: Bool {
-        currentUser?.hasVipAccess ?? false
+        if !ZionFeatureFlags.paidPlansEnabled { return true }
+        return currentUser?.hasVipAccess ?? false
     }
     
     private let db = Firestore.firestore()

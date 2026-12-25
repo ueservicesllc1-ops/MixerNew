@@ -8,7 +8,7 @@ struct SetlistsView: View {
     @ObservedObject var padPlayer = ZionPadPlayer.shared
     
     var compact: Bool = false
-    var canAccessGlobal: Bool = false
+    var canAccessGlobal: Bool = !ZionFeatureFlags.paidPlansEnabled
     var onOpenLibrary: (() -> Void)? = nil
     var onOpenPads: (() -> Void)? = nil
     @State private var showLibraryDrawer = false
@@ -17,7 +17,7 @@ struct SetlistsView: View {
     init(
         dataStore: DataStore = DataStore(),
         compact: Bool = false,
-        canAccessGlobal: Bool = false,
+        canAccessGlobal: Bool = !ZionFeatureFlags.paidPlansEnabled,
         onOpenLibrary: (() -> Void)? = nil,
         onOpenPads: (() -> Void)? = nil
     ) {

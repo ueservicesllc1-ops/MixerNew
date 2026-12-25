@@ -132,19 +132,37 @@ class DataStore: ObservableObject {
                         let sArtist = sData["artist"] as? String
                         let sKey = sData["key"] as? String
                         let sBpm: Double? = (sData["bpm"] as? Double)
+                            ?? (sData["tempo"] as? Double)
                             ?? (sData["bpm"] as? Int).map { Double($0) }
+                            ?? (sData["tempo"] as? Int).map { Double($0) }
                             ?? (sData["bpm"] as? String).flatMap { Double($0) }
+                            ?? (sData["tempo"] as? String).flatMap { Double($0) }
                         
                         var parsedTracks: [SongTrack] = []
+                        var seenTrackIds = Set<String>()
                         if let tracksArray = sData["tracks"] as? [[String: Any]] {
-                            for tData in tracksArray {
-                                let tId = tData["id"] as? String ?? UUID().uuidString
-                                let tPath = tData["path"] as? String ?? (tData["url"] as? String ?? "")
-                                let tName = tData["name"] as? String ?? (tData["title"] as? String ?? "")
-                                let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmedPath.isEmpty {
-                                    parsedTracks.append(SongTrack(id: tId, path: trimmedPath, name: tName))
+                            for (tIdx, tData) in tracksArray.enumerated() {
+                                let tName = (tData["name"] as? String ?? (tData["title"] as? String ?? "Track \(tIdx + 1)"))
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) {
+                                    continue
                                 }
+                                let tPath = (tData["path"] as? String)
+                                    ?? (tData["url"] as? String)
+                                    ?? (tData["normalizedUrl"] as? String)
+                                    ?? (tData["fileUrl"] as? String)
+                                    ?? (tData["downloadUrl"] as? String)
+                                    ?? ""
+                                let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmedPath.isEmpty else { continue }
+                                
+                                let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                var uniqueId = rawId.isEmpty ? "\(sId)_\(tName)_\(tIdx)" : rawId
+                                if seenTrackIds.contains(uniqueId) {
+                                    uniqueId = "\(sId)_\(tName)_\(tIdx)"
+                                }
+                                seenTrackIds.insert(uniqueId)
+                                parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: tName))
                             }
                         }
                         parsedSongs.append(Song(id: sId, name: sName, artist: sArtist, key: sKey, tracks: parsedTracks, bpm: sBpm))
@@ -232,6 +250,7 @@ class DataStore: ObservableObject {
             ?? (data["bpm"] as? String).flatMap { Double($0) }
         
         var parsedTracks: [SongTrack] = []
+        var seenTrackIds = Set<String>()
         
         // 1. Array format
         let rawArray = (data["tracks"] as? [[String: Any]]) ??
@@ -239,40 +258,62 @@ class DataStore: ObservableObject {
                        (data["audioFiles"] as? [[String: Any]]) ??
                        (data["files"] as? [[String: Any]]) ?? []
         
-        for tData in rawArray {
-            let tId = tData["id"] as? String ?? UUID().uuidString
-            let tPath = tData["path"] as? String ??
-                        (tData["url"] as? String ??
-                        (tData["fileUrl"] as? String ??
-                        (tData["downloadUrl"] as? String ?? "")))
-            let tName = tData["name"] as? String ??
+        for (tIdx, tData) in rawArray.enumerated() {
+            let tName = (tData["name"] as? String ??
                         (tData["title"] as? String ??
-                        (tData["type"] as? String ?? "Track"))
-            let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedPath.isEmpty {
-                parsedTracks.append(SongTrack(id: tId, path: trimmedPath, name: tName))
+                        (tData["type"] as? String ?? "Track \(tIdx + 1)")))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+            if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) {
+                continue
             }
+            let tPath = (tData["path"] as? String)
+                        ?? (tData["url"] as? String)
+                        ?? (tData["normalizedUrl"] as? String)
+                        ?? (tData["fileUrl"] as? String)
+                        ?? (tData["downloadUrl"] as? String)
+                        ?? ""
+            let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty else { continue }
+            
+            let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var uniqueId = rawId.isEmpty ? "\(id)_\(tName)_\(tIdx)" : rawId
+            if seenTrackIds.contains(uniqueId) {
+                uniqueId = "\(id)_\(tName)_\(tIdx)"
+            }
+            seenTrackIds.insert(uniqueId)
+            parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: tName))
         }
         
         // 2. Dictionary format
         if parsedTracks.isEmpty {
             let rawDict = (data["tracks"] as? [String: Any]) ?? (data["stems"] as? [String: Any]) ?? [:]
-            for (key, val) in rawDict {
+            for (idx, entry) in rawDict.enumerated() {
+                let key = entry.key
+                let val = entry.value
+                if key == "__PreviewMix" { continue }
                 if let tData = val as? [String: Any] {
-                    let tId = tData["id"] as? String ?? key
-                    let tPath = tData["path"] as? String ??
-                                (tData["url"] as? String ??
-                                (tData["fileUrl"] as? String ??
-                                (tData["downloadUrl"] as? String ?? "")))
-                    let tName = tData["name"] as? String ?? (tData["title"] as? String ?? key)
+                    let tName = (tData["name"] as? String ?? (tData["title"] as? String ?? key))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if tName == "__PreviewMix" || (tData["isWaveformSource"] as? Bool == true) { continue }
+                    let tPath = (tData["path"] as? String)
+                                ?? (tData["url"] as? String)
+                                ?? (tData["normalizedUrl"] as? String)
+                                ?? (tData["fileUrl"] as? String)
+                                ?? (tData["downloadUrl"] as? String)
+                                ?? ""
                     let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmedPath.isEmpty {
-                        parsedTracks.append(SongTrack(id: tId, path: trimmedPath, name: tName))
-                    }
+                    guard !trimmedPath.isEmpty else { continue }
+                    let rawId = (tData["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var uniqueId = rawId.isEmpty ? "\(id)_\(key)_\(idx)" : rawId
+                    if seenTrackIds.contains(uniqueId) { uniqueId = "\(id)_\(key)_\(idx)" }
+                    seenTrackIds.insert(uniqueId)
+                    parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: tName))
                 } else if let tPath = val as? String {
                     let trimmedPath = tPath.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmedPath.isEmpty {
-                        parsedTracks.append(SongTrack(id: key, path: trimmedPath, name: key))
+                        let uniqueId = seenTrackIds.contains(key) ? "\(id)_\(key)_\(idx)" : key
+                        seenTrackIds.insert(uniqueId)
+                        parsedTracks.append(SongTrack(id: uniqueId, path: trimmedPath, name: key))
                     }
                 }
             }
