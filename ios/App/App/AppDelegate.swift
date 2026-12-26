@@ -5,23 +5,17 @@ import FirebaseCore
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
-    var window: UIWindow?
-
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        FirebaseApp.configure()
-        
-        let contentView = MainView()
-            .preferredColorScheme(.dark)
-
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.overrideUserInterfaceStyle = .dark
-        let hostingController = UIHostingController(rootView: contentView)
-        hostingController.overrideUserInterfaceStyle = .dark
-        window.rootViewController = hostingController
-        self.window = window
-        window.makeKeyAndVisible()
-        
+        if FirebaseApp.app() == nil {
+            FirebaseApp.configure()
+        }
         return true
+    }
+
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -34,5 +28,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
         return true
+    }
+}
+
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+
+        let contentView = MainView()
+            .preferredColorScheme(.dark)
+
+        let window = UIWindow(windowScene: windowScene)
+        window.overrideUserInterfaceStyle = .dark
+        let hostingController = UIHostingController(rootView: contentView)
+        hostingController.overrideUserInterfaceStyle = .dark
+        window.rootViewController = hostingController
+        self.window = window
+        window.makeKeyAndVisible()
     }
 }
