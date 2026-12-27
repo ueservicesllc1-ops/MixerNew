@@ -420,20 +420,21 @@ export default function WaveformCanvas({ songId, tracks, duration, hasPreview, s
                 const waveUnplayed = 'rgba(255,255,255,0.28)';
 
                 // Use gradient to split colors at playhead exactly
-                const progressPct = Math.max(0, Math.min(1, currentT / actualDuration));
+                const rawPct = actualDuration > 0 ? (currentT / actualDuration) : 0;
+                const progressPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(1, rawPct)) : 0;
                 const gradient = ctx.createLinearGradient(0, 0, W, 0);
                 
-                // Fallbacks if progress is 0 or 1
+                // Fallbacks if progress is 0 or at/near 1 (avoids addColorStop > 1.0 IndexSizeError)
                 if (progressPct <= 0) {
                     gradient.addColorStop(0, waveUnplayed);
                     gradient.addColorStop(1, waveUnplayed);
-                } else if (progressPct >= 1) {
+                } else if (progressPct >= 0.9999) {
                     gradient.addColorStop(0, wavePlayed);
                     gradient.addColorStop(1, wavePlayed);
                 } else {
                     gradient.addColorStop(0, wavePlayed);
                     gradient.addColorStop(progressPct, wavePlayed);
-                    gradient.addColorStop(progressPct + 0.0001, waveUnplayed);
+                    gradient.addColorStop(Math.min(1, progressPct + 0.0001), waveUnplayed);
                     gradient.addColorStop(1, waveUnplayed);
                 }
 
