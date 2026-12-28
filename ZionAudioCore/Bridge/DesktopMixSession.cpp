@@ -569,18 +569,32 @@ void DesktopMixSession::prepareToPlay(int samplesPerBlockExpected, double sample
     hostSampleRate = sampleRate > 0 ? sampleRate : 44100.0;
     debugBlockCounter = 0;
 
-    // Recompute lengthInSamples now that we know the real host sample rate.
-    // loadStems() stores source-rate sample counts (files may be 44100 Hz while
-    // the device runs at 48000 Hz). Without this recalculation the reported
-    // duration would be ~8.16% shorter, causing songs to be cut off early.
+    int maxCh = 2;
+    for (auto& s : stemSlots)
+        maxCh = juce::jmax(maxCh, s.numChannels);
+    scratch.setSize(maxCh, samplesPerBlockExpected);
+
+    // Requirement: log sampleRate at initialization
+    NativeLog("[TRANSPORT] sampleRate=" + juce::String(hostSampleRate, 2));
+
+    // IMPORTANT: prepare every stem bridge FIRST so each one learns the real device
+    // sample rate (a freshly created bridge assumes 44100 Hz until prepareToPlay()).
+    for (auto& s : stemSlots) {
+        if (auto* src = s.getActiveSource())
+            src->prepareToPlay(samplesPerBlockExpected, hostSampleRate);
+    }
+
+    // Recompute lengthInSamples AFTER the bridges are prepared. loadStems() stores
+    // source-rate sample counts (files may be 44100 Hz while the device runs at 48000 Hz).
+    // Querying getTotalLength() before the bridges knew the device rate returned the
+    // source-rate length, so the transport reported a duration ~8.16% shorter and
+    // stopped the song before the end.
     {
         juce::int64 maxLenHost = 0;
         for (const auto& s : stemSlots) {
-            const double sr = s.sourceSampleRate > 0 ? s.sourceSampleRate : 44100.0;
             const juce::PositionableAudioSource* src = s.getActiveSource();
             if (src == nullptr) continue;
-            const juce::int64 hostLen = src->getTotalLength();
-            maxLenHost = juce::jmax(maxLenHost, hostLen);
+            maxLenHost = juce::jmax(maxLenHost, src->getTotalLength());
         }
         if (maxLenHost > 0)
             lengthInSamples = maxLenHost;
@@ -588,19 +602,6 @@ void DesktopMixSession::prepareToPlay(int samplesPerBlockExpected, double sample
     NativeLog("[TRANSPORT] lengthInSamples=" + juce::String(lengthInSamples) +
               " durationSec=" + juce::String(hostSampleRate > 0 ? (double)lengthInSamples / hostSampleRate : 0.0, 3));
 
-    int maxCh = 2;
-    for (auto& s : stemSlots)
-        maxCh = juce::jmax(maxCh, s.numChannels);
-    scratch.setSize(maxCh, samplesPerBlockExpected);
-
-
-    // Requirement: log sampleRate at initialization
-    NativeLog("[TRANSPORT] sampleRate=" + juce::String(hostSampleRate, 2));
-
-    for (auto& s : stemSlots) {
-        if (auto* src = s.getActiveSource())
-            src->prepareToPlay(samplesPerBlockExpected, hostSampleRate);
-    }
     updateMusicSoundTouchParams();
     NativeLog(
         "[JUCE AUDIO] device_sr=" + juce::String(hostSampleRate, 2) +

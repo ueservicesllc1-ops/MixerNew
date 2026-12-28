@@ -4,7 +4,7 @@ project(zion_audio_bridge)
 # --- Configuración de cmake-js ---
 include_directories(${CMAKE_JS_INC})
 # Añadir ruta manual de node-addon-api
-include_directories("E:/Mixer/node_modules/node-addon-api")
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../node_modules/node-addon-api")
 
 # --- Configuración de JUCE ---
 # Buscamos JUCE en la carpeta de build si ya existe, o lo descargamos
