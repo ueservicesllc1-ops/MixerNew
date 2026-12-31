@@ -32,21 +32,13 @@ class AudioEngineViewModel: ObservableObject {
 
     @Published var tempoRatio: Float = 1.0 {
         didSet {
-            timePitchNodes.values.forEach { $0.rate = tempoRatio }
+            updateTimePitchParams()
         }
     }
 
     @Published var pitchSemitones: Float = 0.0 {
         didSet {
-            let cents = pitchSemitones * 100.0
-            for (trackId, timePitchNode) in timePitchNodes {
-                if let track = loadedTracks.first(where: { $0.id == trackId }) {
-                    let isClickGuide = Self.isClickOrGuideTrack(track.name)
-                    timePitchNode.pitch = isClickGuide ? 0.0 : cents
-                } else {
-                    timePitchNode.pitch = cents
-                }
-            }
+            updateTimePitchParams()
         }
     }
     
@@ -57,10 +49,12 @@ class AudioEngineViewModel: ObservableObject {
 
     // MARK: - Internals
     private let engine = AVAudioEngine()
+    private var orderedTrackIds: [String] = []
     private var playerNodes: [String: AVAudioPlayerNode] = [:]
     private var stemMixerNodes: [String: AVAudioMixerNode] = [:]
     private var timePitchNodes: [String: AVAudioUnitTimePitch] = [:]
     private var audioFiles: [String: AVAudioFile] = [:]
+    private var needsReschedule: Bool = true
 
     // Serial queue for non-blocking file opening & pre-warming
     private let audioIOQueue = DispatchQueue(label: "com.zionstage.audioio", qos: .userInitiated)
@@ -255,10 +249,13 @@ class AudioEngineViewModel: ObservableObject {
                 guard let self = self, self.loadGeneration == myGen else { return }
 
                 self.loadedTracks = openedFiles.map { $0.0 }
+                self.orderedTrackIds = openedFiles.map { $0.0.id }
                 self.stemVolumes.removeAll()
                 self.mutedStems.removeAll()
                 self.soloedStems.removeAll()
                 self.stemPans.removeAll()
+
+                let isDefaultTimePitch = abs(self.tempoRatio - 1.0) < 0.001 && abs(self.pitchSemitones) < 0.01
 
                 for (track, audioFile) in openedFiles {
                     let playerNode = AVAudioPlayerNode()
@@ -268,6 +265,7 @@ class AudioEngineViewModel: ObservableObject {
                     let isClickGuide = Self.isClickOrGuideTrack(track.name)
                     timePitch.rate = self.tempoRatio
                     timePitch.pitch = isClickGuide ? 0.0 : (self.pitchSemitones * 100.0)
+                    timePitch.bypass = isDefaultTimePitch
 
                     self.engine.attach(playerNode)
                     self.engine.attach(stemMixer)
@@ -488,17 +486,53 @@ class AudioEngineViewModel: ObservableObject {
         return sqrt(sum / Float(max(1, frameCount / 2)))
     }
 
-    private func scheduleAllFromPosition(_ positionSeconds: Double) {
-        for (trackId, playerNode) in playerNodes {
-            guard let audioFile = audioFiles[trackId] else { continue }
-            let sampleRate = audioFile.fileFormat.sampleRate
-            let startFrame = AVAudioFramePosition(positionSeconds * sampleRate)
-            let totalFrames = audioFile.length
-            let remainingFrames = AVAudioFrameCount(max(0, totalFrames - startFrame))
+    private func updateTimePitchParams() {
+        let bypass = abs(tempoRatio - 1.0) < 0.001 && abs(pitchSemitones) < 0.01
+        let cents = pitchSemitones * 100.0
+        for trackId in orderedTrackIds {
+            guard let timePitchNode = timePitchNodes[trackId] else { continue }
+            timePitchNode.rate = tempoRatio
+            if let track = loadedTracks.first(where: { $0.id == trackId }) {
+                let isClickGuide = Self.isClickOrGuideTrack(track.name)
+                timePitchNode.pitch = isClickGuide ? 0.0 : cents
+            } else {
+                timePitchNode.pitch = cents
+            }
+            // Keep bypass identical across ALL tracks at unity tempo/pitch so every stem
+            // has identical latency (0 ms) and no transient smearing on Click/Drums/Cues.
+            timePitchNode.bypass = bypass
+        }
+    }
 
-            guard remainingFrames > 0 else { continue }
+    private func currentElapsedSeconds() -> Double {
+        for trackId in orderedTrackIds {
+            guard let node = playerNodes[trackId],
+                  let audioFile = audioFiles[trackId] else { continue }
+            let startFrame = max(0, AVAudioFramePosition(seekPosition * audioFile.fileFormat.sampleRate))
+            guard startFrame < audioFile.length,
+                  let lastRenderTime = node.lastRenderTime,
+                  lastRenderTime.isSampleTimeValid,
+                  let playerTime = node.playerTime(forNodeTime: lastRenderTime),
+                  playerTime.sampleRate > 0 else { continue }
+            // During the pre-roll window before commonStartTime arrives, sampleTime is negative.
+            return max(0.0, Double(playerTime.sampleTime) / playerTime.sampleRate)
+        }
+        return 0.0
+    }
+
+    private func scheduleAllFromPosition(_ positionSeconds: Double) {
+        let engineRunning = engine.isRunning
+        for trackId in orderedTrackIds {
+            guard let playerNode = playerNodes[trackId],
+                  let audioFile = audioFiles[trackId] else { continue }
+            let sampleRate = audioFile.fileFormat.sampleRate
+            let startFrame = max(0, AVAudioFramePosition(positionSeconds * sampleRate))
+            let totalFrames = audioFile.length
 
             playerNode.stop()
+            guard startFrame < totalFrames else { continue }
+
+            let remainingFrames = AVAudioFrameCount(totalFrames - startFrame)
             playerNode.scheduleSegment(
                 audioFile,
                 startingFrame: startFrame,
@@ -507,12 +541,20 @@ class AudioEngineViewModel: ObservableObject {
                 completionCallbackType: .dataConsumed,
                 completionHandler: nil
             )
+
+            // Prime disk-read buffers before play(at:) so all stems start sample-accurately
+            // without stalling on the first callback (prevents destiempo on 10+ stem songs).
+            if engineRunning {
+                let prepareFrames = min(AVAudioFrameCount(4096), remainingFrames)
+                playerNode.prepare(withFrameCount: prepareFrames)
+            }
         }
+        needsReschedule = false
     }
 
     // MARK: - Playback Controls
     func play() {
-        guard !isPlaying, !playerNodes.isEmpty else { return }
+        guard !isPlaying, !orderedTrackIds.isEmpty else { return }
 
         if !engine.isRunning {
             try? engine.start()
@@ -522,11 +564,27 @@ class AudioEngineViewModel: ObservableObject {
         if duration > 0 && seekPosition >= duration - 0.1 {
             seekPosition = 0.0
             currentTime = 0.0
-            scheduleAllFromPosition(0)
+            needsReschedule = true
         }
 
-        for playerNode in playerNodes.values {
-            playerNode.play()
+        if needsReschedule {
+            scheduleAllFromPosition(seekPosition)
+        }
+
+        // Sample-accurate synchronous start across ALL tracks using a shared future hostTime.
+        // Calling play() without `at:` lets each AVAudioPlayerNode start on a different render
+        // cycle, causing audible flam/desync between Click, Drums, Bass, and the rest of the stems.
+        let preRollSeconds: TimeInterval = 0.08
+        let startHostTime = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: preRollSeconds)
+        let commonStartTime = AVAudioTime(hostTime: startHostTime)
+
+        for trackId in orderedTrackIds {
+            guard let playerNode = playerNodes[trackId],
+                  let audioFile = audioFiles[trackId] else { continue }
+            let startFrame = max(0, AVAudioFramePosition(seekPosition * audioFile.fileFormat.sampleRate))
+            if startFrame < audioFile.length {
+                playerNode.play(at: commonStartTime)
+            }
         }
         isPlaying = true
         startProgressTimer()
@@ -534,25 +592,33 @@ class AudioEngineViewModel: ObservableObject {
 
     func pause() {
         guard isPlaying else { return }
-        if let firstNode = playerNodes.values.first,
-           let lastRenderTime = firstNode.lastRenderTime,
-           let playerTime = firstNode.playerTime(forNodeTime: lastRenderTime) {
-            let sampleRate = playerTime.sampleRate
-            seekPosition += Double(playerTime.sampleTime) / sampleRate
+        let elapsed = currentElapsedSeconds()
+        let upperBound = duration > 0 ? duration : Double.greatestFiniteMagnitude
+        seekPosition = max(0.0, min(upperBound, seekPosition + elapsed))
+        currentTime = seekPosition
+
+        // Stop all nodes and force a clean reschedule on resume so pause/play cycles
+        // never accumulate per-track offset drift.
+        for trackId in orderedTrackIds {
+            playerNodes[trackId]?.stop()
         }
-        for playerNode in playerNodes.values { playerNode.pause() }
         isPlaying = false
+        needsReschedule = true
         stopProgressTimer()
     }
 
     func stop() {
-        for playerNode in playerNodes.values { playerNode.stop() }
+        for trackId in orderedTrackIds {
+            playerNodes[trackId]?.stop()
+        }
         isPlaying = false
         seekPosition = 0.0
         self.currentTime = 0.0
         stopProgressTimer()
-        if !playerNodes.isEmpty {
+        if !orderedTrackIds.isEmpty {
             scheduleAllFromPosition(0)
+        } else {
+            needsReschedule = true
         }
     }
 
@@ -560,7 +626,9 @@ class AudioEngineViewModel: ObservableObject {
         let wasPlaying = isPlaying
         let clampedTime = max(0, min(duration, time))
 
-        for playerNode in playerNodes.values { playerNode.stop() }
+        for trackId in orderedTrackIds {
+            playerNodes[trackId]?.stop()
+        }
         isPlaying = false
         stopProgressTimer()
 
@@ -650,12 +718,8 @@ class AudioEngineViewModel: ObservableObject {
     }
 
     private func updateCurrentTime() {
-        guard isPlaying,
-              let firstNode = playerNodes.values.first,
-              let lastRenderTime = firstNode.lastRenderTime,
-              let playerTime = firstNode.playerTime(forNodeTime: lastRenderTime) else { return }
-
-        let elapsed = Double(playerTime.sampleTime) / playerTime.sampleRate
+        guard isPlaying, !orderedTrackIds.isEmpty else { return }
+        let elapsed = currentElapsedSeconds()
         let total = seekPosition + elapsed
 
         if duration > 0.5 && total >= duration - 0.08 {
@@ -682,10 +746,12 @@ class AudioEngineViewModel: ObservableObject {
         for timePitch in timePitchNodes.values {
             engine.detach(timePitch)
         }
+        orderedTrackIds.removeAll()
         playerNodes.removeAll()
         stemMixerNodes.removeAll()
         timePitchNodes.removeAll()
         audioFiles.removeAll()
+        needsReschedule = true
         
         DispatchQueue.main.async {
             self.duration = 0
