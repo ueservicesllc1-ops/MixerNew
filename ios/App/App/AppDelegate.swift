@@ -9,6 +9,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if FirebaseApp.app() == nil {
             FirebaseApp.configure()
         }
+        application.isIdleTimerDisabled = true
         return true
     }
 
@@ -47,5 +48,18 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.rootViewController = hostingController
         self.window = window
         window.makeKeyAndVisible()
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 }
